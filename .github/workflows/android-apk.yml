@@ -1,0 +1,56 @@
+name: Android APK (teste)
+
+# Build manual de APK instalável para teste no aparelho (sideload).
+# Assinado com a chave de debug gerada pelo Expo; não é build de loja.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          add-job-summary: on-failure
+      - run: npm ci --no-audit --no-fund
+      - name: Baixar modelos do MediaPipe
+        run: node scripts/baixar-modelos.mjs
+      - name: Testes, typecheck e lint
+        run: |
+          npm test
+          npx tsc --noEmit
+          npx expo lint
+      - name: Gerar projeto Android (prebuild)
+        run: npx expo prebuild --platform android --no-install
+      - name: Compilar APK release (assinatura de debug)
+        working-directory: android
+        run: ./gradlew --no-daemon assembleRelease -PreactNativeArchitectures=arm64-v8a
+      - name: Nomear APK para download
+        run: |
+          apk=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$apk" projetoai-lpo-teste.apk
+          ls -lh projetoai-lpo-teste.apk
+          echo "### ProjetoAI LPO APK de teste" >> "$GITHUB_STEP_SUMMARY"
+          echo "- arquivo: projetoai-lpo-teste.apk ($(numfmt --to=iec "$(stat -c %s projetoai-lpo-teste.apk)"))" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: projetoai-lpo-teste-apk
+          path: projetoai-lpo-teste.apk
+          retention-days: 30
+          if-no-files-found: error

@@ -1,0 +1,27 @@
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.test-build/
+
+# Modelos do MediaPipe: baixados no CI/local por scripts/baixar-modelos.mjs
+assets/models/*.task
+
+# Native gerado pelo prebuild
+/ios
+/android
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+*.pem
+.env
+.env*.local
+*.tsbuildinfo

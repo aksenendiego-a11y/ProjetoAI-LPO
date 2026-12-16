@@ -9,7 +9,10 @@ Movimentos previstos:
 - **Jerk** (segundo tempo)
 - **Clean & Jerk** (movimento completo)
 
-> Estado atual: especificação e preview aprovados para estudo. Ainda não há código de análise neste repositório e nada foi integrado ao ProjetoAI.
+> Estado atual: protótipo standalone testável (versão 0.1.0), com app
+> Expo/React Native próprio e APK de teste gerado pelo GitHub Actions.
+> Nada foi integrado ao ProjetoAI principal. O funcionamento no aparelho
+> ainda precisa ser confirmado em teste real.
 
 ## Objetivo
 
@@ -60,11 +63,62 @@ Uma câmera só tem limites, então o ângulo recomendado muda por objetivo:
 - Velocidade de pico exige taxa de análise maior que a da análise corporal genérica atual; isso precisa ser validado no aparelho real.
 - Os critérios de feedback serão calibrados com o treinador a partir de vídeos reais, considerando diferenças de antropometria — não existe uma posição única ideal para todos.
 
+## Protótipo atual (0.1.0)
+
+App standalone em português, sem login e sem backend:
+
+1. **Início:** escolha Snatch, Clean, Jerk ou Clean & Jerk, informe carga
+   (kg) e sua altura (cm, usada para calibrar a escala) e confira a
+   orientação de câmera do movimento;
+2. **Câmera:** pose MediaPipe no aparelho, com pessoa travada (o
+   esqueleto não pula para outra pessoa), botão trocar pessoa e
+   iniciar/finalizar tentativa;
+3. **Resultado:** veredito, o que foi bem, o que faltou, próxima
+   tentativa, gráfico da trajetória, velocidade média e de pico, altura
+   máxima, afastamento, tempos de fase e posição corporal por fase.
+
+Limites do MVP, mostrados também na tela de resultado:
+
+- A posição da barra é **estimada pelo ponto médio dos punhos**. O
+  rastreamento real da anilha/barra é a próxima etapa;
+- A escala usa a altura informada (distância nariz–tornozelo ≈ 90% da
+  altura). Câmera fora do eixo lateral, corpo cortado ou poucos quadros
+  degradam a leitura; com leitura fraca, o app avisa em vez de inventar
+  número;
+- A velocidade de pico depende da taxa de análise que o aparelho
+  sustentar; o resultado mostra quantos quadros/s foram alcançados.
+
+### Instalar e testar o APK
+
+1. Baixe o APK de teste (`projetoai-lpo-teste.apk`) do artefato do
+   workflow **Android APK (teste)** no GitHub Actions;
+2. Instale no Android (pode ser preciso permitir instalação de fontes
+   desconhecidas). É um APK de teste assinado com chave de debug, não é
+   build de loja;
+3. Abra **ProjetoAI LPO**, escolha o movimento, informe carga e altura,
+   permita a câmera, posicione o celular conforme a orientação, toque em
+   **Iniciar tentativa**, faça o levantamento e toque em **Finalizar e
+   analisar**.
+
+### Desenvolvimento
+
+```bash
+npm ci
+npm run modelos   # baixa os modelos .task oficiais (fora do git)
+npm test          # testes da lógica de análise (sequências sintéticas)
+npx tsc --noEmit  # typecheck
+npx expo lint     # lint
+```
+
+O APK sai pelo workflow `.github/workflows/android-apk.yml`
+(`workflow_dispatch`): baixa os modelos, roda testes/typecheck/lint,
+faz o prebuild Android e compila `assembleRelease` arm64.
+
 ## Roteiro
 
-1. Preview navegável das telas (início, análise ao vivo, resultado do Snatch e resultado do Clean & Jerk) — feito;
-2. Protótipo isolado de rastreamento da barra/anilha com calibração de escala;
-3. Detecção de fases do Snatch e do Clean & Jerk;
-4. Métricas de velocidade, trajetória e posição corporal por fase;
-5. Feedback por levantamento calibrado com vídeos reais;
-6. Integração ao ProjetoAI somente após aprovação do protótipo.
+1. Preview navegável das telas — feito;
+2. Protótipo standalone com barra estimada pelos punhos e escala pela
+   altura do atleta — feito (0.1.0), aguardando validação no aparelho;
+3. Rastreamento real da barra/anilha com calibração de escala;
+4. Feedback calibrado com vídeos reais do treinador;
+5. Integração ao ProjetoAI somente após aprovação do protótipo.
