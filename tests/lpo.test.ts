@@ -186,3 +186,78 @@ test('trava segue a mesma pessoa e ignora quem passa atrás', () => {
   const segunda = selecionarPessoaLpo([outra, atleta], primeira.ancora, 100);
   assert.equal(segunda.pessoa, primeira.pessoa);
 });
+
+// --- Anilha como ponto da barra ---
+
+/** Anexa a anilha detectada no centro verdadeiro da barra de cada quadro. */
+function comAnilha(quadros: QuadroLpo[], raio = 0.1, confianca = 0.8): QuadroLpo[] {
+  return quadros.map((q) => {
+    const pulso = q.pontos.leftWrist;
+    return {
+      ...q,
+      anilha: pulso
+        ? { x: pulso.x + 0.01, y: pulso.y, raio, confianca }
+        : null,
+    };
+  });
+}
+
+test('anilha manda na barra mesmo com os punhos escondidos e deslocados', () => {
+  const quadros = comAnilha(interpolar(SNATCH_BOM)).map((q) => ({
+    ...q,
+    pontos: {
+      ...q.pontos,
+      // Pulso atrás da anilha: leitura deslocada e sem visibilidade.
+      leftWrist: { x: 0.85, y: 0.5, visibility: 0, presence: 0 },
+      rightWrist: { x: 0.87, y: 0.5, visibility: 0, presence: 0 },
+    },
+  }));
+  const analise = analisarTentativaLpo(quadros, {
+    movimento: 'snatch', cargaKg: 80, alturaCm: 175, diametroAnilhaCm: 45,
+  });
+  assert.equal(analise.qualidade, 'boa');
+  assert.equal(analise.fonteBarra, 'anilha');
+  assert.equal(analise.percentualAnilha, 100);
+  assert.ok((analise.velocidadePico ?? 0) > 1, `pico ${analise.velocidadePico}`);
+  assert.ok((analise.alturaMaximaM ?? 0) > 1.4);
+  assert.ok((analise.afastamentoMaxCm ?? 99) < 10);
+  assert.match(analise.avisos.join(' '), /centro da anilha/);
+});
+
+test('escala sai do diâmetro da anilha quando ela é lida', () => {
+  // Raio 0,10 da altura do quadro + anilha de 45 cm => escala de
+  // 2,25 m por unidade; barra de y=0,78 até y=0,06, chão em 0,94:
+  // altura máxima ≈ (0,94 − 0,06) × 2,25 ≈ 1,98 m.
+  const analise = analisarTentativaLpo(comAnilha(interpolar(SNATCH_BOM), 0.1), {
+    movimento: 'snatch', cargaKg: 80, alturaCm: 175, diametroAnilhaCm: 45,
+  });
+  assert.equal(analise.qualidade, 'boa');
+  assert.ok(
+    Math.abs((analise.alturaMaximaM ?? 0) - 1.98) < 0.08,
+    `altura ${analise.alturaMaximaM}`,
+  );
+  assert.match(analise.avisos.join(' '), /Escala calibrada pelo diâmetro da anilha \(45 cm\)/);
+});
+
+test('lacuna de ~300 ms sem corpo no meio da puxada ainda analisa', () => {
+  const quadros = comAnilha(interpolar(SNATCH_BOM)).map((q) => (
+    q.t >= 600 && q.t <= 900 ? { ...q, pontos: {} } : q
+  ));
+  const analise = analisarTentativaLpo(quadros, {
+    movimento: 'snatch', cargaKg: 80, alturaCm: 175, diametroAnilhaCm: 45,
+  });
+  assert.equal(analise.qualidade, 'boa');
+  assert.ok((analise.velocidadePico ?? 0) > 1, `pico ${analise.velocidadePico}`);
+  assert.ok(analise.fases.some((f) => f.nome === 'recepcao'));
+});
+
+test('sem anilha, volta para a estimativa pelos punhos', () => {
+  const analise = analisarTentativaLpo(interpolar(SNATCH_BOM), {
+    movimento: 'snatch', cargaKg: 80, alturaCm: 175,
+  });
+  assert.equal(analise.qualidade, 'boa');
+  assert.equal(analise.fonteBarra, 'punhos');
+  assert.equal(analise.percentualAnilha, 0);
+  assert.match(analise.avisos.join(' '), /estimada pelo ponto médio dos punhos/);
+  assert.match(analise.avisos.join(' '), /Escala calibrada pela altura informada/);
+});

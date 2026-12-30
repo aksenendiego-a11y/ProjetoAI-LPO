@@ -7,6 +7,7 @@ import {
   type PoseFailure,
   type PoseFrame,
   type PoseModel,
+  type PosePlate,
 } from '@yosefsabag/mediapipe-pose';
 import { Asset } from 'expo-asset';
 import { StatusBar } from 'expo-status-bar';
@@ -27,12 +28,13 @@ import modeloCompleto from './assets/models/pose_landmarker_full.task';
 import modeloLeve from './assets/models/pose_landmarker_lite.task';
 import {
   analisarTentativaLpo,
-  estimarBarra,
   ORIENTACAO_CAMERA,
+  pontoBarraAoVivo,
   ROTULOS_MOVIMENTO,
   selecionarPessoaLpo,
   type AnaliseLpo,
   type AncoraPessoaLpo,
+  type AnilhaLpo,
   type MovimentoLpo,
   type QuadroLpo,
 } from './src/lib/lpo';
@@ -99,11 +101,13 @@ export default function App() {
   const [movimento, setMovimento] = useState<MovimentoLpo>('snatch');
   const [carga, setCarga] = useState('80');
   const [altura, setAltura] = useState('175');
+  const [anilha, setAnilha] = useState('45');
   const [erroFormulario, setErroFormulario] = useState<string | null>(null);
   const [resultado, setResultado] = useState<AnaliseLpo | null>(null);
 
   const cargaKg = Number(carga.replace(',', '.'));
   const alturaCm = Number(altura.replace(',', '.'));
+  const diametroAnilhaCm = Number(anilha.replace(',', '.'));
 
   function abrirCamera() {
     if (!cargaKg || cargaKg <= 0 || cargaKg > 400) {
@@ -112,6 +116,10 @@ export default function App() {
     }
     if (!alturaCm || alturaCm < 100 || alturaCm > 230) {
       setErroFormulario('Informe sua altura em cm (ex.: 175). Ela calibra a escala das medidas.');
+      return;
+    }
+    if (!diametroAnilhaCm || diametroAnilhaCm < 20 || diametroAnilhaCm > 60) {
+      setErroFormulario('Informe o diâmetro da anilha maior em cm (bumper = 45). Ele calibra a escala.');
       return;
     }
     setErroFormulario(null);
@@ -129,6 +137,8 @@ export default function App() {
           setCarga={setCarga}
           altura={altura}
           setAltura={setAltura}
+          anilha={anilha}
+          setAnilha={setAnilha}
           erro={erroFormulario}
           abrirCamera={abrirCamera}
         />
@@ -138,6 +148,7 @@ export default function App() {
           movimento={movimento}
           cargaKg={cargaKg}
           alturaCm={alturaCm}
+          diametroAnilhaCm={diametroAnilhaCm}
           voltar={() => setTela('inicio')}
           concluir={(analise) => {
             setResultado(analise);
@@ -173,6 +184,8 @@ interface PropsInicio {
   setCarga: (v: string) => void;
   altura: string;
   setAltura: (v: string) => void;
+  anilha: string;
+  setAnilha: (v: string) => void;
   erro: string | null;
   abrirCamera: () => void;
 }
@@ -231,7 +244,21 @@ function TelaInicio(props: PropsInicio) {
             accessibilityLabel="Sua altura em centímetros, para calibrar a escala"
           />
         </View>
+        <View style={{ flex: 1 }}>
+          <Text style={estilos.rotuloInput}>Anilha maior (cm)</Text>
+          <TextInput
+            value={props.anilha}
+            onChangeText={props.setAnilha}
+            keyboardType="decimal-pad"
+            style={estilos.input}
+            accessibilityLabel="Diâmetro da anilha maior em centímetros, para calibrar a escala"
+          />
+        </View>
       </View>
+      <Text style={estilos.textoCinza}>
+        A anilha é detectada automaticamente e o centro dela vira o ponto da
+        barra. Bumper tem 45 cm de diâmetro.
+      </Text>
       {props.erro && <Text style={estilos.erro}>{props.erro}</Text>}
 
       <View style={estilos.guia}>
@@ -257,11 +284,12 @@ interface PropsCamera {
   movimento: MovimentoLpo;
   cargaKg: number;
   alturaCm: number;
+  diametroAnilhaCm: number;
   voltar: () => void;
   concluir: (analise: AnaliseLpo) => void;
 }
 
-function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCamera) {
+function TelaCamera({ movimento, cargaKg, alturaCm, diametroAnilhaCm, voltar, concluir }: PropsCamera) {
   const [permissao, setPermissao] = useState<Permissao>('desconhecida');
   const [pedindo, setPedindo] = useState(false);
   const [rodando, setRodando] = useState(false);
@@ -269,6 +297,8 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
   const [quadrosGravados, setQuadrosGravados] = useState(0);
   const [pessoaTravada, setPessoaTravada] = useState(false);
   const [confianca, setConfianca] = useState<number | null>(null);
+  const [anilhaAtual, setAnilhaAtual] = useState<PosePlate | null>(null);
+  const [imagemAtual, setImagemAtual] = useState({ width: 0, height: 0 });
   const [cameraFrontal, setCameraFrontal] = useState<CameraFacing>('back');
   const [falha, setFalha] = useState<string | null>(null);
   const [avisoCompatibilidade, setAvisoCompatibilidade] = useState<string | null>(null);
@@ -279,12 +309,18 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
     ? modeloPreparado.caminho
     : null;
   const [quadroTravado, setQuadroTravado] = useState<PoseFrame | null>(null);
+  // Linha de trajetória do centro da anilha durante a tentativa,
+  // como no vídeo de referência: nasce ao iniciar e fica desenhada
+  // sobre a câmera até finalizar.
+  const [trajetoria, setTrajetoria] = useState<{ x: number; y: number }[]>([]);
   const [tamanhoCamera, setTamanhoCamera] = useState({ width: 0, height: 0 });
 
   const ancoraRef = useRef<AncoraPessoaLpo | null>(null);
   const quadrosRef = useRef<QuadroLpo[]>([]);
   const gravandoRef = useRef(false);
   const ultimaUiRef = useRef(0);
+  const ultimoEsqueletoMsRef = useRef(0);
+  const trajetoriaRef = useRef<{ x: number; y: number }[]>([]);
 
   useEffect(() => {
     let cancelado = false;
@@ -336,21 +372,52 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
     const selecao = selecionarPessoaLpo(candidatos, ancoraRef.current, instante);
     ancoraRef.current = selecao.ancora;
     setPessoaTravada(Boolean(selecao.pessoa));
-    setQuadroTravado(selecao.pessoa ? { ...quadro, landmarks: selecao.pessoa } : null);
     if (selecao.pessoa) {
-      const barra = estimarBarra(selecao.pessoa);
+      ultimoEsqueletoMsRef.current = instante;
+      setQuadroTravado({ ...quadro, landmarks: selecao.pessoa });
+    } else if (instante - ultimoEsqueletoMsRef.current > 300) {
+      // Segura o último esqueleto por ~300 ms: perder a pessoa num
+      // quadro só (anilha na frente) não apaga o boneco da tela.
+      setQuadroTravado(null);
+    }
+    // Anilha detectada automaticamente: só entra na gravação quando
+    // travada; candidato ainda confirmando fica só no marcador.
+    const placa = quadro.plate ?? null;
+    setAnilhaAtual(placa);
+    setImagemAtual({ width: quadro.imageWidth, height: quadro.imageHeight });
+    const anilhaGravada: AnilhaLpo | null = placa?.locked
+      ? { x: placa.x, y: placa.y, raio: placa.radius, confianca: placa.confidence }
+      : null;
+    if (selecao.pessoa) {
+      const barra = pontoBarraAoVivo(selecao.pessoa, anilhaGravada);
       setConfianca(barra?.confianca ?? null);
-      if (gravandoRef.current) {
-        quadrosRef.current.push({
-          t: instante,
-          pontos: selecao.pessoa,
-          aspecto: quadro.imageHeight > 0 ? quadro.imageWidth / quadro.imageHeight : undefined,
-        });
-        const agora = Date.now();
-        if (agora - ultimaUiRef.current >= 200) {
-          ultimaUiRef.current = agora;
-          setQuadrosGravados(quadrosRef.current.length);
+    } else {
+      setConfianca(null);
+    }
+    // Grava também quando a pessoa some atrás da anilha mas ela segue
+    // travada: a análise interpola o corpo nas lacunas curtas.
+    if (gravandoRef.current && (selecao.pessoa || anilhaGravada)) {
+      quadrosRef.current.push({
+        t: instante,
+        pontos: selecao.pessoa ?? {},
+        aspecto: quadro.imageHeight > 0 ? quadro.imageWidth / quadro.imageHeight : undefined,
+        anilha: anilhaGravada,
+      });
+      if (anilhaGravada && anilhaGravada.confianca >= 0.4) {
+        const pontos = trajetoriaRef.current;
+        const ultimo = pontos[pontos.length - 1];
+        if (!ultimo || Math.hypot(anilhaGravada.x - ultimo.x, anilhaGravada.y - ultimo.y) > 0.004) {
+          pontos.push({ x: anilhaGravada.x, y: anilhaGravada.y });
+          if (pontos.length > 600) {
+            trajetoriaRef.current = pontos.filter((_, i) => i % 2 === 0);
+          }
+          setTrajetoria([...trajetoriaRef.current]);
         }
+      }
+      const agora = Date.now();
+      if (agora - ultimaUiRef.current >= 200) {
+        ultimaUiRef.current = agora;
+        setQuadrosGravados(quadrosRef.current.length);
       }
     }
   }, []);
@@ -380,6 +447,8 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
 
   function iniciarTentativa() {
     quadrosRef.current = [];
+    trajetoriaRef.current = [];
+    setTrajetoria([]);
     setQuadrosGravados(0);
     gravandoRef.current = true;
     setGravando(true);
@@ -389,7 +458,9 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
     gravandoRef.current = false;
     setGravando(false);
     setRodando(false);
-    concluir(analisarTentativaLpo(quadrosRef.current, { movimento, cargaKg, alturaCm }));
+    concluir(analisarTentativaLpo(quadrosRef.current, {
+      movimento, cargaKg, alturaCm, diametroAnilhaCm,
+    }));
   }
 
   function trocarPessoa() {
@@ -475,12 +546,27 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
           </View>
         )}
 
+        {trajetoria.length > 1 && rodando && tamanhoCamera.width > 0 && imagemAtual.width > 0 && (
+          <LinhaTrajetoria pontos={trajetoria} imagem={imagemAtual} visao={tamanhoCamera} />
+        )}
+
+        {anilhaAtual && rodando && tamanhoCamera.width > 0 && imagemAtual.width > 0 && (
+          <MarcadorAnilha
+            anilha={anilhaAtual}
+            imagem={imagemAtual}
+            visao={tamanhoCamera}
+          />
+        )}
+
         <View pointerEvents="none" style={estilos.selosCamera}>
           <Text style={estilos.selo}>
             {gravando ? `● GRAVANDO TENTATIVA · ${quadrosGravados} quadros` : 'PRONTO'}
           </Text>
           <Text style={estilos.selo}>
             {pessoaTravada ? 'Pessoa travada ✓' : 'Procurando pessoa…'}
+          </Text>
+          <Text style={estilos.selo}>
+            {anilhaAtual?.locked ? 'Anilha travada ✓' : 'Procurando anilha…'}
           </Text>
         </View>
       </View>
@@ -489,8 +575,12 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
       {falha && <Text style={estilos.erro}>{falha}</Text>}
       <Text style={estilos.textoCinza}>
         {configuracao.rotulo}
-        {confianca !== null ? ` · leitura dos punhos ${numero(confianca * 100)}%` : ''}
-        {' · barra estimada pelos punhos'}
+        {anilhaAtual?.locked
+          ? ` · centro da anilha ${numero(anilhaAtual.confidence * 100)}%`
+          : ' · procurando a anilha'}
+        {!anilhaAtual?.locked && confianca !== null
+          ? ` · punhos ${numero(confianca * 100)}% (reserva)`
+          : ''}
       </Text>
 
       {!gravando ? (
@@ -535,6 +625,74 @@ function TelaCamera({ movimento, cargaKg, alturaCm, voltar, concluir }: PropsCam
   );
 }
 
+interface PropsMarcador {
+  anilha: PosePlate;
+  imagem: { width: number; height: number };
+  visao: { width: number; height: number };
+}
+
+// Círculo sobre a anilha detectada, com o centro marcado: é esse
+// centro que vira o ponto da barra. Mesmo mapeamento cover-fit do
+// esqueleto (escala pelo maior lado, imagem centrada e cortada).
+// Linha verde da trajetória do centro da anilha, desenhada ao vivo
+// sobre a câmera durante a tentativa (pedido a partir do vídeo de
+// referência). Mesmo mapeamento cover-fit do marcador.
+function LinhaTrajetoria({ pontos, imagem, visao }: {
+  pontos: { x: number; y: number }[];
+  imagem: { width: number; height: number };
+  visao: { width: number; height: number };
+}) {
+  const escala = Math.max(visao.width / imagem.width, visao.height / imagem.height);
+  const desenhadaW = imagem.width * escala;
+  const desenhadaH = imagem.height * escala;
+  const texto = pontos
+    .map((p) => `${p.x * desenhadaW + (visao.width - desenhadaW) / 2},${p.y * desenhadaH + (visao.height - desenhadaH) / 2}`)
+    .join(' ');
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <Svg width={visao.width} height={visao.height}>
+        <Polyline
+          points={texto}
+          fill="none"
+          stroke="#2ee66b"
+          strokeWidth={4}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          opacity={0.9}
+        />
+      </Svg>
+    </View>
+  );
+}
+
+function MarcadorAnilha({ anilha, imagem, visao }: PropsMarcador) {
+  const escala = Math.max(visao.width / imagem.width, visao.height / imagem.height);
+  const desenhadaW = imagem.width * escala;
+  const desenhadaH = imagem.height * escala;
+  const cx = anilha.x * desenhadaW + (visao.width - desenhadaW) / 2;
+  const cy = anilha.y * desenhadaH + (visao.height - desenhadaH) / 2;
+  const raioPx = anilha.radius * imagem.height * escala;
+  const cor = anilha.locked ? CORES.laranja : '#f2c14e';
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <Svg width={visao.width} height={visao.height}>
+        <Circle
+          cx={cx}
+          cy={cy}
+          r={raioPx}
+          fill="none"
+          stroke={cor}
+          strokeWidth={3}
+          strokeDasharray={anilha.locked ? undefined : '7 6'}
+        />
+        <Circle cx={cx} cy={cy} r={5} fill={cor} />
+        <Line x1={cx - 12} y1={cy} x2={cx + 12} y2={cy} stroke={cor} strokeWidth={2} />
+        <Line x1={cx} y1={cy - 12} x2={cx} y2={cy + 12} stroke={cor} strokeWidth={2} />
+      </Svg>
+    </View>
+  );
+}
+
 interface PropsResultado {
   analise: AnaliseLpo;
   novaTentativa: () => void;
@@ -542,17 +700,22 @@ interface PropsResultado {
 }
 
 function TelaResultado({ analise, novaTentativa, trocarMovimento }: PropsResultado) {
+  const detalheFonte = analise.fonteBarra === 'anilha'
+    ? 'centro da anilha'
+    : analise.fonteBarra === 'mista'
+      ? `anilha em ${analise.percentualAnilha}% dos quadros`
+      : 'estimativa pelos punhos';
   const metricas = [
-    { rotulo: 'Velocidade de pico', valor: `${numero(analise.velocidadePico, 2)} m/s`, detalhe: 'estimativa pelos punhos' },
+    { rotulo: 'Velocidade de pico', valor: `${numero(analise.velocidadePico, 2)} m/s`, detalhe: detalheFonte },
     { rotulo: 'Velocidade média', valor: `${numero(analise.velocidadeMedia, 2)} m/s`, detalhe: 'na puxada' },
-    { rotulo: 'Altura máxima da barra', valor: `${numero(analise.alturaMaximaM, 2)} m`, detalhe: 'estimativa calibrada' },
+    { rotulo: 'Altura máxima da barra', valor: `${numero(analise.alturaMaximaM, 2)} m`, detalhe: detalheFonte },
     { rotulo: 'Afastamento máximo', valor: `${numero(analise.afastamentoMaxCm)} cm`, detalhe: 'em relação à saída' },
     { rotulo: 'Tempo até a extensão', valor: `${numero(analise.tempoAteExtensao, 2)} s`, detalhe: 'da saída à extensão' },
     { rotulo: 'Tempo de entrada', valor: `${numero(analise.tempoEntrada, 2)} s`, detalhe: 'extensão até a recepção' },
   ];
   if (analise.jerk) {
     metricas.push(
-      { rotulo: 'Drive do Jerk', valor: `${numero(analise.jerk.velocidadeDrive, 2)} m/s`, detalhe: 'velocidade estimada' },
+      { rotulo: 'Drive do Jerk', valor: `${numero(analise.jerk.velocidadeDrive, 2)} m/s`, detalhe: detalheFonte },
       { rotulo: 'Dip / Split', valor: `${numero(analise.jerk.dipCm)} / ${numero(analise.jerk.splitCm)} cm`, detalhe: 'profundidade / comprimento' },
     );
   }
@@ -575,7 +738,11 @@ function TelaResultado({ analise, novaTentativa, trocarMovimento }: PropsResulta
 
       {analise.trajetoria.length > 1 && (
         <View style={estilos.cartao}>
-          <Text style={estilos.cartaoTitulo}>Trajetória estimada da barra</Text>
+          <Text style={estilos.cartaoTitulo}>
+            {analise.fonteBarra === 'punhos'
+              ? 'Trajetória estimada da barra'
+              : 'Trajetória do centro da anilha'}
+          </Text>
           <GraficoTrajetoria trajetoria={analise.trajetoria} />
           <Text style={estilos.textoCinza}>
             Horizontal: deslocamento em cm a partir da saída. Vertical: altura em cm.
@@ -637,7 +804,8 @@ function TelaResultado({ analise, novaTentativa, trocarMovimento }: PropsResulta
           <Text key={aviso} style={estilos.textoCinza}>• {aviso}</Text>
         ))}
         <Text style={estilos.textoCinza}>
-          • Escala calibrada pela altura informada; câmera fora do eixo lateral degrada as medidas.
+          • Câmera fora do eixo lateral degrada as medidas; confira se o círculo
+          ficou sobre a anilha certa durante a tentativa.
         </Text>
       </View>
 
@@ -782,6 +950,7 @@ const estilos = StyleSheet.create({
     left: 12,
     right: 12,
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     gap: 8,
   },

@@ -1,13 +1,17 @@
 // Lógica pura do protótipo de análise de LPO (Snatch, Clean, Jerk e
 // Clean & Jerk) a partir dos pontos corporais detectados no aparelho.
 //
-// Limites honestos do MVP:
-// - A posição da barra é ESTIMADA pelo ponto médio dos punhos. O
-//   rastreamento real da anilha/barra é uma etapa futura.
-// - Centímetros e m/s usam escala calibrada pela altura informada do
-//   atleta (distância nariz–tornozelo ≈ 90% da altura). Câmera fora
-//   do eixo lateral, corpo cortado ou poucos quadros degradam a
-//   leitura; nesse caso o resultado avisa em vez de inventar número.
+// Limites honestos:
+// - A posição da barra é o CENTRO DA ANILHA detectado automaticamente
+//   no aparelho (a anilha esconde o pulso durante o levantamento).
+//   Sem leitura boa da anilha num quadro, cai para a estimativa pelo
+//   ponto médio dos punhos, e o resultado diz qual fonte foi usada.
+// - Centímetros e m/s usam escala calibrada pelo diâmetro da anilha
+//   maior quando ela é lida em quadros suficientes; senão, pela
+//   altura informada do atleta (nariz–tornozelo ≈ 90% da altura).
+//   Câmera fora do eixo lateral, corpo cortado ou poucos quadros
+//   degradam a leitura; nesse caso o resultado avisa em vez de
+//   inventar número.
 // - Nenhum vídeo é gravado ou enviado: só os pontos e os tempos.
 
 export type MovimentoLpo = 'snatch' | 'clean' | 'jerk' | 'cleanJerk';
@@ -34,19 +38,35 @@ export type NomePontoLpo =
 
 export type PontosLpo = Partial<Record<NomePontoLpo, PontoLpo | null>>;
 
+/** Anilha maior detectada no quadro: centro normalizado como os
+ * landmarks (x pela largura, y pela altura) e raio normalizado pela
+ * altura do quadro. */
+export interface AnilhaLpo {
+  x: number;
+  y: number;
+  raio: number;
+  confianca: number;
+}
+
 export interface QuadroLpo {
   /** Timestamp do quadro em milissegundos. */
   t: number;
   pontos: PontosLpo;
   /** Largura/altura da imagem da câmera, para corrigir o eixo x. */
   aspecto?: number;
+  /** Centro da anilha detectado neste quadro, quando travado. */
+  anilha?: AnilhaLpo | null;
 }
 
 export interface ConfigTentativaLpo {
   movimento: MovimentoLpo;
   cargaKg: number;
   alturaCm: number;
+  /** Diâmetro da anilha maior em cm (bumper = 45). Calibra a escala. */
+  diametroAnilhaCm?: number;
 }
+
+export type FonteBarraLpo = 'anilha' | 'punhos' | 'mista';
 
 export interface FaseLpo {
   nome: string;
@@ -89,6 +109,10 @@ export interface AnaliseLpo {
   cargaKg: number;
   qualidade: 'boa' | 'fraca';
   avisos: string[];
+  /** De onde saiu a posição da barra: centro da anilha, punhos ou misto. */
+  fonteBarra: FonteBarraLpo;
+  /** Percentual de quadros utilizáveis com a barra vindo da anilha. */
+  percentualAnilha: number;
   quadros: number;
   fps: number | null;
   duracaoSegundos: number | null;
@@ -241,6 +265,8 @@ export function selecionarPessoaLpo<T extends PontosLpo>(
 interface QuadroDerivado {
   t: number;
   barra: PontoLpo;
+  fonteBarra: 'anilha' | 'punhos';
+  raioAnilha: number | null;
   quadril: PontoLpo;
   ombro: PontoLpo;
   joelho: PontoLpo;
@@ -271,23 +297,44 @@ function anguloMedioLados(
   return valores.reduce((s, v) => s + v, 0) / valores.length;
 }
 
+/** Confiança mínima para o centro da anilha virar o ponto da barra. */
+export const CONFIANCA_MINIMA_ANILHA = 0.4;
+
+function anilhaUtilizavel(anilha: AnilhaLpo | null | undefined): AnilhaLpo | null {
+  if (!anilha) return null;
+  if (!Number.isFinite(anilha.x) || !Number.isFinite(anilha.y)) return null;
+  if (!(anilha.raio > 0) || anilha.confianca < CONFIANCA_MINIMA_ANILHA) return null;
+  return anilha;
+}
+
 function derivar(quadro: QuadroLpo): QuadroDerivado | null {
   const p = quadro.pontos;
-  const barra = medio(p.leftWrist, p.rightWrist);
+  // O centro da anilha manda; os punhos são só reserva, porque a
+  // anilha esconde o pulso justamente durante o levantamento.
+  const anilha = anilhaUtilizavel(quadro.anilha);
+  const barra = anilha ? { x: anilha.x, y: anilha.y } : medio(p.leftWrist, p.rightWrist);
   const quadril = medio(p.leftHip, p.rightHip);
   const ombro = medio(p.leftShoulder, p.rightShoulder);
   const joelho = medio(p.leftKnee, p.rightKnee);
   const tornozelo = medio(p.leftAnkle, p.rightAnkle);
   if (!barra || !quadril || !ombro || !joelho || !tornozelo) return null;
   const chaves: (PontoLpo | null | undefined)[] = [
-    p.leftWrist, p.rightWrist, p.leftHip, p.rightHip,
+    p.leftHip, p.rightHip,
     p.leftShoulder, p.rightShoulder, p.leftKnee, p.rightKnee,
     p.leftAnkle, p.rightAnkle, p.nose,
   ];
-  const confianca = chaves.reduce((s, ponto) => s + visibilidade(ponto), 0) / chaves.length;
+  // Com a anilha como fonte, pulso escondido não derruba a confiança;
+  // entra a confiança da própria anilha no lugar dos punhos.
+  const confiancaCorpo = chaves.reduce((s, ponto) => s + visibilidade(ponto), 0) / chaves.length;
+  const confianca = anilha
+    ? (confiancaCorpo * chaves.length + limitar(anilha.confianca, 0, 1)) / (chaves.length + 1)
+    : (confiancaCorpo * chaves.length
+      + visibilidade(p.leftWrist) + visibilidade(p.rightWrist)) / (chaves.length + 2);
   return {
     t: quadro.t,
     barra,
+    fonteBarra: anilha ? 'anilha' : 'punhos',
+    raioAnilha: anilha ? anilha.raio : null,
     quadril,
     ombro,
     joelho,
@@ -304,7 +351,7 @@ function derivar(quadro: QuadroLpo): QuadroDerivado | null {
   };
 }
 
-/** Estimativa instantânea da barra para a tela ao vivo. */
+/** Estimativa instantânea da barra pelos punhos (reserva). */
 export function estimarBarra(pontos: PontosLpo): { x: number; y: number; confianca: number } | null {
   const barra = medio(pontos.leftWrist, pontos.rightWrist);
   if (!barra) return null;
@@ -313,6 +360,128 @@ export function estimarBarra(pontos: PontosLpo): { x: number; y: number; confian
     y: barra.y,
     confianca: (visibilidade(pontos.leftWrist) + visibilidade(pontos.rightWrist)) / 2,
   };
+}
+
+/** Ponto da barra ao vivo: centro da anilha quando lido, senão punhos. */
+export function pontoBarraAoVivo(
+  pontos: PontosLpo,
+  anilha: AnilhaLpo | null | undefined,
+): { x: number; y: number; confianca: number; fonte: 'anilha' | 'punhos' } | null {
+  const utilizavel = anilhaUtilizavel(anilha);
+  if (utilizavel) {
+    return {
+      x: utilizavel.x,
+      y: utilizavel.y,
+      confianca: utilizavel.confianca,
+      fonte: 'anilha',
+    };
+  }
+  const punhos = estimarBarra(pontos);
+  return punhos ? { ...punhos, fonte: 'punhos' } : null;
+}
+
+// --- Preenchimento de lacunas curtas ---
+// A pessoa some atrás da anilha por instantes e a anilha pode piscar:
+// lacunas de até ~500 ms são interpoladas para a tentativa não zerar.
+// Lacuna maior continua faltando — interpolar seria inventar leitura.
+
+const LACUNA_MAXIMA_MS = 500;
+
+function interpolarPonto(a: PontoLpo, b: PontoLpo, f: number): PontoLpo {
+  return {
+    x: a.x + (b.x - a.x) * f,
+    y: a.y + (b.y - a.y) * f,
+    visibility: Math.min(visibilidade(a), visibilidade(b)),
+    presence: Math.min(visibilidade(a), visibilidade(b)),
+  };
+}
+
+function interpolarAnilha(a: AnilhaLpo, b: AnilhaLpo, f: number): AnilhaLpo {
+  return {
+    x: a.x + (b.x - a.x) * f,
+    y: a.y + (b.y - a.y) * f,
+    raio: a.raio + (b.raio - a.raio) * f,
+    confianca: Math.min(a.confianca, b.confianca),
+  };
+}
+
+function preencherLacunas(quadrosBrutos: QuadroLpo[]): QuadroLpo[] {
+  const ordenados = [...quadrosBrutos].sort((a, b) => a.t - b.t);
+  // Insere quadros interpolados onde a gravação tem um buraco curto
+  // (pessoa perdida por instantes = nenhum quadro gravado).
+  const comInseridos: QuadroLpo[] = [];
+  for (let i = 0; i < ordenados.length; i += 1) {
+    const atual = ordenados[i];
+    const anterior = comInseridos[comInseridos.length - 1];
+    if (anterior) {
+      const dt = atual.t - anterior.t;
+      if (dt > 60 && dt <= LACUNA_MAXIMA_MS) {
+        const passos = Math.floor(dt / 33);
+        for (let s = 1; s < passos; s += 1) {
+          const f = (s * 33) / dt;
+          const pontos: PontosLpo = {};
+          const nomes = new Set([
+            ...Object.keys(anterior.pontos),
+            ...Object.keys(atual.pontos),
+          ]) as Set<NomePontoLpo>;
+          for (const nome of nomes) {
+            const a = anterior.pontos[nome];
+            const b = atual.pontos[nome];
+            pontos[nome] = a && b ? interpolarPonto(a, b, f) : null;
+          }
+          comInseridos.push({
+            t: anterior.t + s * 33,
+            pontos,
+            aspecto: atual.aspecto ?? anterior.aspecto,
+            anilha: anterior.anilha && atual.anilha
+              ? interpolarAnilha(anterior.anilha, atual.anilha, f)
+              : null,
+          });
+        }
+      }
+    }
+    comInseridos.push(atual);
+  }
+  // Preenche ponto/anilha que falta num quadro cercado de leituras
+  // boas dentro da janela máxima.
+  const nomes = new Set<NomePontoLpo>();
+  for (const q of comInseridos) {
+    for (const nome of Object.keys(q.pontos)) nomes.add(nome as NomePontoLpo);
+  }
+  return comInseridos.map((quadro, i) => {
+    const pontos: PontosLpo = { ...quadro.pontos };
+    for (const nome of nomes) {
+      if (pontos[nome]) continue;
+      let antes: QuadroLpo | null = null;
+      let depois: QuadroLpo | null = null;
+      for (let j = i - 1; j >= 0 && quadro.t - comInseridos[j].t <= LACUNA_MAXIMA_MS; j -= 1) {
+        if (comInseridos[j].pontos[nome]) { antes = comInseridos[j]; break; }
+      }
+      for (let j = i + 1; j < comInseridos.length && comInseridos[j].t - quadro.t <= LACUNA_MAXIMA_MS; j += 1) {
+        if (comInseridos[j].pontos[nome]) { depois = comInseridos[j]; break; }
+      }
+      if (antes && depois && depois.t - antes.t <= LACUNA_MAXIMA_MS) {
+        const f = (quadro.t - antes.t) / (depois.t - antes.t);
+        pontos[nome] = interpolarPonto(antes.pontos[nome]!, depois.pontos[nome]!, f);
+      }
+    }
+    let anilha = quadro.anilha ?? null;
+    if (!anilha) {
+      let antes: QuadroLpo | null = null;
+      let depois: QuadroLpo | null = null;
+      for (let j = i - 1; j >= 0 && quadro.t - comInseridos[j].t <= LACUNA_MAXIMA_MS; j -= 1) {
+        if (comInseridos[j].anilha) { antes = comInseridos[j]; break; }
+      }
+      for (let j = i + 1; j < comInseridos.length && comInseridos[j].t - quadro.t <= LACUNA_MAXIMA_MS; j += 1) {
+        if (comInseridos[j].anilha) { depois = comInseridos[j]; break; }
+      }
+      if (antes?.anilha && depois?.anilha && depois.t - antes.t <= LACUNA_MAXIMA_MS) {
+        const f = (quadro.t - antes.t) / (depois.t - antes.t);
+        anilha = interpolarAnilha(antes.anilha, depois.anilha, f);
+      }
+    }
+    return { ...quadro, pontos, anilha };
+  });
 }
 
 function suavizar(valores: number[], janela = 3): number[] {
@@ -338,19 +507,46 @@ export function analisarTentativaLpo(
   quadrosBrutos: QuadroLpo[],
   config: ConfigTentativaLpo,
 ): AnaliseLpo {
-  const avisos: string[] = [
-    'Posição da barra estimada pelo ponto médio dos punhos (rastreamento da anilha é etapa futura).',
-  ];
-  const derivados = quadrosBrutos
+  const avisos: string[] = [];
+  const derivados = preencherLacunas(quadrosBrutos)
     .map(derivar)
     .filter((q): q is QuadroDerivado => q !== null)
     .sort((a, b) => a.t - b.t);
+
+  const quadrosAnilha = derivados.filter((q) => q.fonteBarra === 'anilha').length;
+  const percentualAnilha = derivados.length
+    ? Math.round((quadrosAnilha / derivados.length) * 100)
+    : 0;
+  const fonteBarra: FonteBarraLpo = percentualAnilha >= 85
+    ? 'anilha'
+    : percentualAnilha <= 15
+      ? 'punhos'
+      : 'mista';
+  if (derivados.length) {
+    if (fonteBarra === 'anilha') {
+      avisos.push(
+        `Posição da barra pelo centro da anilha detectado automaticamente (${percentualAnilha}% dos quadros).`,
+      );
+    } else if (fonteBarra === 'mista') {
+      avisos.push(
+        `Posição da barra pelo centro da anilha em ${percentualAnilha}% dos quadros; `
+        + 'no restante, estimativa pelo ponto médio dos punhos.',
+      );
+    } else {
+      avisos.push(
+        'A anilha não foi lida com confiança nesta tentativa: posição da barra '
+        + 'estimada pelo ponto médio dos punhos.',
+      );
+    }
+  }
 
   const base: AnaliseLpo = {
     movimento: config.movimento,
     cargaKg: config.cargaKg,
     qualidade: 'fraca',
     avisos,
+    fonteBarra,
+    percentualAnilha,
     quadros: derivados.length,
     fps: null,
     duracaoSegundos: null,
@@ -390,19 +586,38 @@ export function analisarTentativaLpo(
   }
   const confiancaMedia = derivados.reduce((s, q) => s + q.confianca, 0) / derivados.length;
   if (confiancaMedia < 0.45) {
-    avisos.push('Confiança baixa nos pontos do corpo: confira luz, distância e oclusão pela anilha.');
+    avisos.push('Confiança baixa nos pontos do corpo: confira luz, distância e corpo inteiro no quadro.');
     return base;
   }
 
-  // Escala: maior distância nariz–tornozelo ≈ 90% da altura informada.
+  // Escala preferida: diâmetro da anilha maior (objeto de tamanho
+  // conhecido no mesmo plano da barra). Reserva: maior distância
+  // nariz–tornozelo ≈ 90% da altura informada.
+  const diametroAnilhaCm = config.diametroAnilhaCm ?? 45;
+  const raiosAnilha = derivados
+    .map((q) => q.raioAnilha)
+    .filter((r): r is number => r !== null && r > 0)
+    .sort((a, b) => a - b);
+  const raioMediano = raiosAnilha.length
+    ? raiosAnilha[Math.floor(raiosAnilha.length / 2)]
+    : null;
+  const escalaAnilha = raioMediano !== null
+    && raiosAnilha.length >= Math.max(5, derivados.length * 0.3)
+    && diametroAnilhaCm >= 20 && diametroAnilhaCm <= 60
+    ? (diametroAnilhaCm / 100) / (2 * raioMediano)
+    : null;
   const extensao = Math.max(
     ...derivados.map((q) => (q.nariz ? q.tornozelo.y - q.nariz.y : 0)),
   );
-  if (extensao < 0.3 || config.alturaCm < 100 || config.alturaCm > 230) {
+  if (escalaAnilha === null
+    && (extensao < 0.3 || config.alturaCm < 100 || config.alturaCm > 230)) {
     avisos.push('Não consegui calibrar a escala: confira a altura informada e o corpo inteiro no quadro.');
     return base;
   }
-  const escalaM = ((config.alturaCm / 100) * 0.9) / extensao;
+  const escalaM = escalaAnilha ?? ((config.alturaCm / 100) * 0.9) / extensao;
+  avisos.push(escalaAnilha !== null
+    ? `Escala calibrada pelo diâmetro da anilha (${formatar(diametroAnilhaCm)} cm).`
+    : 'Escala calibrada pela altura informada.');
   const aspecto = derivados[Math.floor(derivados.length / 2)].aspecto;
   const chaoY = Math.max(...derivados.map((q) => Math.max(q.tornozelo.y, q.pe?.y ?? 0)));
 
